@@ -717,8 +717,8 @@ public class ZeroTierOneService extends VpnService implements Runnable, EventLis
             }
             this.udpThread = null;
         }
-        if (this.tunTapAdapter != null && this.tunTapAdapter.isRunning()) {
-            this.tunTapAdapter.interrupt();
+        if (this.tunTapAdapter != null) {
+            this.tunTapAdapter.interrupt(0);
             try {
                 this.tunTapAdapter.join();
             } catch (InterruptedException ignored) {
@@ -1093,8 +1093,9 @@ public class ZeroTierOneService extends VpnService implements Runnable, EventLis
     public void onEvent(Event event) {
         LogUtil.d(TAG, "Event: " + event.toString());
         // 更新节点状态
-        if (this.node.isInited()) {
-            this.eventBus.post(new NodeStatusEvent(this.node.status(), this.node.getVersion()));
+        Node currentNode = this.node;
+        if (currentNode != null && currentNode.isInited()) {
+            this.eventBus.post(new NodeStatusEvent(currentNode.status(), currentNode.getVersion()));
         }
     }
 

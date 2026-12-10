@@ -55,6 +55,10 @@ public class NDPTable {
         timeoutThread.start();
     }
 
+    public boolean isRunning() {
+        return running;
+    }
+
     /* access modifiers changed from: protected */
     public void stop() {
         running = false;

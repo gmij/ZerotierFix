@@ -51,13 +51,15 @@ public class TunTapAdapter implements VirtualNetworkFrameListener {
     private final HashMap<Route, Long> routeMap = new HashMap<>();
     private final long networkId;
     private final ZeroTierOneService ztService;
-    private ARPTable arpTable = new ARPTable();
-    private FileInputStream in;
-    private NDPTable ndpTable = new NDPTable();
-    private Node node;
-    private FileOutputStream out;
-    private Thread receiveThread;
-    private ParcelFileDescriptor vpnSocket;
+    private final Object threadLock = new Object();
+    private final Object tableLock = new Object();
+    private volatile ARPTable arpTable = new ARPTable();
+    private volatile FileInputStream in;
+    private volatile NDPTable ndpTable = new NDPTable();
+    private volatile Node node;
+    private volatile FileOutputStream out;
+    private volatile Thread receiveThread;
+    private volatile ParcelFileDescriptor vpnSocket;
     /** 智能路由管理器（可为 null，表示功能未启用） */
     private SmartRoutingManager smartRoutingManager;
     /** 当前网络的智能路由模式（0=关闭，1=国内直连，2=GFW列表，3=组合模式） */
@@ -134,6 +136,14 @@ public class TunTapAdapter implements VirtualNetworkFrameListener {
     public TunTapAdapter(ZeroTierOneService zeroTierOneService, long j) {
         this.ztService = zeroTierOneService;
         this.networkId = j;
+    }
+
+    NDPTable getNdpTable() {
+        return this.ndpTable;
+    }
+
+    ARPTable getArpTable() {
+        return this.arpTable;
     }
 
     /**
@@ -342,74 +352,145 @@ public class TunTapAdapter implements VirtualNetworkFrameListener {
         return (inetAddress.getAddress()[0] & 0xFF) == 0xFF;
     }
 
-    public void startThreads() {
-        this.receiveThread = new Thread("Tunnel Receive Thread") {
+    /**
+     * 轮询 TUN 文件描述符等待可读数据；提取为包级方法以便单元测试覆盖。
+     */
+    int pollInput(java.io.FileDescriptor fd, int timeoutMs) throws ErrnoException {
+        var pfd = new StructPollfd();
+        pfd.fd = fd;
+        pfd.events = (short) OsConstants.POLLIN;
+        return Os.poll(new StructPollfd[]{pfd}, timeoutMs);
+    }
 
-            @Override
-            public void run() {
-                // 创建 ARP、NDP 表
-                if (TunTapAdapter.this.ndpTable == null) {
-                    TunTapAdapter.this.ndpTable = new NDPTable();
+    private void stopIdleTables() {
+        NDPTable ndp;
+        ARPTable arp;
+        synchronized (this.threadLock) {
+            Thread thread = this.receiveThread;
+            if (thread != null && thread.isAlive()) {
+                return;
+            }
+            synchronized (this.tableLock) {
+                ndp = this.ndpTable;
+                this.ndpTable = null;
+                arp = this.arpTable;
+                this.arpTable = null;
+            }
+        }
+        if (ndp != null) {
+            ndp.stop();
+        }
+        if (arp != null) {
+            arp.stop();
+        }
+    }
+
+    public void startThreads() {
+        synchronized (this.threadLock) {
+            Thread prevThread = this.receiveThread;
+            if (prevThread != null && prevThread.isAlive()) {
+                prevThread.interrupt();
+            }
+            final NDPTable threadNdpTable;
+            final ARPTable threadArpTable;
+            synchronized (this.tableLock) {
+                // 若上一代接收线程仍在异步收尾中，为其保留旧表引用由其 finally 释放，
+                // 并为新线程分配独立的表实例，避免旧线程退出时将新表置空。
+                if (this.ndpTable == null || !this.ndpTable.isRunning()
+                        || (prevThread != null && prevThread.isAlive())) {
+                    this.ndpTable = new NDPTable();
                 }
-                if (TunTapAdapter.this.arpTable == null) {
-                    TunTapAdapter.this.arpTable = new ARPTable();
+                if (this.arpTable == null || !this.arpTable.isRunning()
+                        || (prevThread != null && prevThread.isAlive())) {
+                    this.arpTable = new ARPTable();
                 }
-                try {
-                    LogUtil.d(TunTapAdapter.TAG, "TUN Receive Thread Started");
-                    var buffer = ByteBuffer.allocate(32767);
-                    buffer.order(ByteOrder.LITTLE_ENDIAN);
-                    // 使用 Os.poll() 阻塞等待 TUN fd 可读，避免非阻塞 fd 上的轮询延迟。
-                    // 原先依赖 Thread.sleep(10) 的轮询方式会导致 ACK 吞吐量上限约 100/s，
-                    // 从而将单连接 TCP 下载速度卡在 ~100KB/s。
-                    var pfd = new StructPollfd();
-                    pfd.fd = TunTapAdapter.this.vpnSocket.getFileDescriptor();
-                    pfd.events = (short) OsConstants.POLLIN;
-                    var pollFds = new StructPollfd[]{pfd};
-                    while (!isInterrupted()) {
-                        try {
-                            // 最多阻塞 10s。中断路径通过关闭 fd（EBADF）即刻返回，
-                            // 无需短超时来响应 interrupt()，加长超时可减少空闲时的 CPU 唤醒频率。
-                            Os.poll(pollFds, 10000);
-                            int readCount = TunTapAdapter.this.in.read(buffer.array());
-                            if (readCount > 0) {
-                                DebugLog.d(TunTapAdapter.TAG, "Sending packet to ZeroTier. " + readCount + " bytes.");
-                                var readData = new byte[readCount];
-                                System.arraycopy(buffer.array(), 0, readData, 0, readCount);
-                                byte iPVersion = IPPacketUtils.getIPVersion(readData);
-                                if (iPVersion == 4) {
-                                    TunTapAdapter.this.handleIPv4Packet(readData);
-                                } else if (iPVersion == 6) {
-                                    TunTapAdapter.this.handleIPv6Packet(readData);
-                                } else {
-                                    LogUtil.e(TunTapAdapter.TAG, "Unknown IP version");
+                threadNdpTable = this.ndpTable;
+                threadArpTable = this.arpTable;
+            }
+            final FileInputStream threadIn = this.in;
+            final ParcelFileDescriptor threadVpnSocket = this.vpnSocket;
+            final java.io.FileDescriptor threadFd =
+                    threadVpnSocket != null ? threadVpnSocket.getFileDescriptor() : null;
+
+            final Thread worker = new Thread("Tunnel Receive Thread") {
+
+                @Override
+                public void run() {
+                    try {
+                        if (threadIn == null) {
+                            LogUtil.e(TunTapAdapter.TAG, "TUN Receive Thread aborted: input stream is null");
+                            return;
+                        }
+                        LogUtil.d(TunTapAdapter.TAG, "TUN Receive Thread Started");
+                        var buffer = ByteBuffer.allocate(32767);
+                        buffer.order(ByteOrder.LITTLE_ENDIAN);
+                        while (!isInterrupted() && TunTapAdapter.this.receiveThread == Thread.currentThread()) {
+                            try {
+                                // 最多阻塞 10s。中断路径通过关闭 fd（EBADF）即刻返回，
+                                // 无需短超时来响应 interrupt()，加长超时可减少空闲时的 CPU 唤醒频率。
+                                if (threadFd != null) {
+                                    pollInput(threadFd, 10000);
                                 }
-                                buffer.clear();
+                                int readCount = threadIn.read(buffer.array());
+                                if (readCount < 0) {
+                                    break;
+                                }
+                                if (readCount > 0) {
+                                    DebugLog.d(TunTapAdapter.TAG, "Sending packet to ZeroTier. " + readCount + " bytes.");
+                                    var readData = new byte[readCount];
+                                    System.arraycopy(buffer.array(), 0, readData, 0, readCount);
+                                    byte iPVersion = IPPacketUtils.getIPVersion(readData);
+                                    if (iPVersion == 4) {
+                                        TunTapAdapter.this.handleIPv4Packet(readData);
+                                    } else if (iPVersion == 6) {
+                                        TunTapAdapter.this.handleIPv6Packet(readData);
+                                    } else {
+                                        LogUtil.e(TunTapAdapter.TAG, "Unknown IP version");
+                                    }
+                                    buffer.clear();
+                                }
+                            } catch (ErrnoException e) {
+                                // fd 已关闭（EBADF）或线程被标记中断，正常退出。
+                                if (isInterrupted() || e.errno == OsConstants.EBADF) break;
+                                LogUtil.e(TunTapAdapter.TAG, "poll error in TUN Receive: " + e.getMessage(), e);
+                            } catch (IOException e) {
+                                // TUN fd 已关闭或发生 I/O 错误。
+                                // 若线程已被标记中断（通常是 interrupt() 先置中断标志再关闭 fd），则正常退出；
+                                // 否则记录错误并继续等待下一个数据包。
+                                if (isInterrupted()) {
+                                    break;
+                                }
+                                LogUtil.e(TunTapAdapter.TAG, "Error in TUN Receive: " + e.getMessage(), e);
                             }
-                        } catch (ErrnoException e) {
-                            // fd 已关闭（EBADF）或线程被标记中断，正常退出。
-                            if (isInterrupted() || e.errno == OsConstants.EBADF) break;
-                            LogUtil.e(TunTapAdapter.TAG, "poll error in TUN Receive: " + e.getMessage(), e);
-                        } catch (IOException e) {
-                            // TUN fd 已关闭或发生 I/O 错误。
-                            // 若线程已被标记中断（通常是 interrupt() 先关闭 fd 再设标志），则正常退出；
-                            // 否则记录错误并继续等待下一个数据包。
-                            if (isInterrupted()) {
-                                break;
+                        }
+                    } finally {
+                        LogUtil.d(TunTapAdapter.TAG, "TUN Receive Thread ended");
+                        // 关闭 ARP、NDP 表（仅清理并停止本线程所属表实例，避免并发竞态导致空指针）
+                        synchronized (TunTapAdapter.this.tableLock) {
+                            if (TunTapAdapter.this.ndpTable == threadNdpTable) {
+                                TunTapAdapter.this.ndpTable = null;
                             }
-                            LogUtil.e(TunTapAdapter.TAG, "Error in TUN Receive: " + e.getMessage(), e);
+                            if (TunTapAdapter.this.arpTable == threadArpTable) {
+                                TunTapAdapter.this.arpTable = null;
+                            }
+                        }
+                        if (threadNdpTable != null) {
+                            threadNdpTable.stop();
+                        }
+                        if (threadArpTable != null) {
+                            threadArpTable.stop();
+                        }
+                        synchronized (TunTapAdapter.this.threadLock) {
+                            if (TunTapAdapter.this.receiveThread == Thread.currentThread()) {
+                                TunTapAdapter.this.receiveThread = null;
+                            }
                         }
                     }
-                } finally {
-                    LogUtil.d(TunTapAdapter.TAG, "TUN Receive Thread ended");
-                    // 关闭 ARP、NDP 表
-                    TunTapAdapter.this.ndpTable.stop();
-                    TunTapAdapter.this.ndpTable = null;
-                    TunTapAdapter.this.arpTable.stop();
-                    TunTapAdapter.this.arpTable = null;
                 }
-            }
-        };
-        this.receiveThread.start();
+            };
+            this.receiveThread = worker;
+            worker.start();
+        }
     }
 
     /**
@@ -464,14 +545,17 @@ public class TunTapAdapter implements VirtualNetworkFrameListener {
                                         byte[] resp = net.kaaass.zerotierfix.util.smartroute.DnsPacketParser
                                                 .buildFakeResponse(packetData, fakeIp);
                                         if (resp != null) {
-                                            try {
-                                                synchronized (tunWriteLock) {
-                                                    this.out.write(resp);
+                                            FileOutputStream outRef = this.out;
+                                            if (outRef != null) {
+                                                try {
+                                                    synchronized (tunWriteLock) {
+                                                        outRef.write(resp);
+                                                    }
+                                                    DebugLog.d(TAG, "Fake-IP DNS 响应: " + domain
+                                                            + " → " + fakeIp.getHostAddress());
+                                                } catch (java.io.IOException e) {
+                                                    LogUtil.e(TAG, "Fake-IP DNS 写回失败: " + e.getMessage());
                                                 }
-                                                DebugLog.d(TAG, "Fake-IP DNS 响应: " + domain
-                                                        + " → " + fakeIp.getHostAddress());
-                                            } catch (java.io.IOException e) {
-                                                LogUtil.e(TAG, "Fake-IP DNS 写回失败: " + e.getMessage());
                                             }
                                             return; // 已处理，不转发到 ZT
                                         }
@@ -719,8 +803,13 @@ public class TunTapAdapter implements VirtualNetworkFrameListener {
 
         // 代理功能已移除
 
+        Node nodeRef = this.node;
+        if (nodeRef == null) {
+            return;
+        }
+
         if (this.isIPv6Multicast(destIP)) {
-            var result = this.node.multicastSubscribe(this.networkId, multicastAddressToMAC(destIP));
+            var result = nodeRef.multicastSubscribe(this.networkId, multicastAddressToMAC(destIP));
             if (result != ResultCode.RESULT_OK) {
                 LogUtil.e(TAG, "Error when calling multicastSubscribe: " + result);
             }
@@ -750,6 +839,11 @@ public class TunTapAdapter implements VirtualNetworkFrameListener {
 
         DebugLog.d(TAG, "本地IPv6地址: " + localV6Address + "/" + cidr);
 
+        NDPTable ndp = this.ndpTable;
+        if (ndp == null) {
+            return; // TUN 正在重建中，ndpTable 已被 teardown
+        }
+
         long localMac = cachedLocalMac;
         long[] nextDeadline = new long[1];
 
@@ -758,8 +852,9 @@ public class TunTapAdapter implements VirtualNetworkFrameListener {
         boolean sendNSPacket = false;
         if (this.isNeighborSolicitation(packetData)) {
             // 收到本地 NS 报文，根据 NDP 表记录确定是否广播查询
-            if (this.ndpTable.hasMacForAddress(destIP)) {
-                destMac = this.ndpTable.getMacForAddress(destIP);
+            long cachedMac = ndp.getMacForAddress(destIP);
+            if (cachedMac != -1L) {
+                destMac = cachedMac;
                 DebugLog.d(TAG, "NS包: 目的IP=" + destIP + "的MAC已知=" + StringUtils.macAddressToString(destMac));
             } else {
                 destMac = InetAddressUtils.ipv6ToMulticastAddress(destIP);
@@ -771,8 +866,9 @@ public class TunTapAdapter implements VirtualNetworkFrameListener {
             DebugLog.d(TAG, "IPv6多播: 目的IP=" + destIP + ", 多播MAC=" + StringUtils.macAddressToString(destMac));
         } else if (this.isNeighborAdvertisement(packetData)) {
             // 收到本地 NA 报文
-            if (this.ndpTable.hasMacForAddress(destIP)) {
-                destMac = this.ndpTable.getMacForAddress(destIP);
+            long cachedMac = ndp.getMacForAddress(destIP);
+            if (cachedMac != -1L) {
+                destMac = cachedMac;
                 DebugLog.d(TAG, "NA包: 目的IP=" + destIP + "的MAC已知=" + StringUtils.macAddressToString(destMac));
             } else {
                 // 目标 MAC 未知，不发送数据包
@@ -782,9 +878,10 @@ public class TunTapAdapter implements VirtualNetworkFrameListener {
             sendNSPacket = true;
         } else {
             // 收到普通数据包，根据 NDP 表记录确定是否发送 NS 请求
-            if (this.ndpTable.hasMacForAddress(destIP)) {
+            long cachedMac = ndp.getMacForAddress(destIP);
+            if (cachedMac != -1L) {
                 // 目标地址 MAC 已知
-                destMac = this.ndpTable.getMacForAddress(destIP);
+                destMac = cachedMac;
                 DebugLog.d(TAG, "普通IPv6包: 目的IP=" + destIP + "的MAC已知=" + StringUtils.macAddressToString(destMac));
             } else {
                 destMac = 0L;
@@ -794,7 +891,7 @@ public class TunTapAdapter implements VirtualNetworkFrameListener {
         }
         // 发送数据包
         if (destMac != 0L) {
-            var result = this.node.processVirtualNetworkFrame(System.currentTimeMillis(), this.networkId, localMac, destMac, IPV6_PACKET, 0, packetData, nextDeadline);
+            var result = nodeRef.processVirtualNetworkFrame(System.currentTimeMillis(), this.networkId, localMac, destMac, IPV6_PACKET, 0, packetData, nextDeadline);
             if (result != ResultCode.RESULT_OK) {
                 LogUtil.e(TAG, "Error calling processVirtualNetworkFrame: " + result.toString());
             } else {
@@ -810,8 +907,8 @@ public class TunTapAdapter implements VirtualNetworkFrameListener {
                 DebugLog.d(TAG, "NS请求使用多播地址: " + StringUtils.macAddressToString(destMac));
             }
             DebugLog.d(TAG, "发送邻居请求(NS): 源IP=" + sourceIP + ", 目的IP=" + destIP);
-            packetData = this.ndpTable.getNeighborSolicitationPacket(sourceIP, destIP, localMac);
-            var result = this.node.processVirtualNetworkFrame(System.currentTimeMillis(), this.networkId, localMac, destMac, IPV6_PACKET, 0, packetData, nextDeadline);
+            packetData = ndp.getNeighborSolicitationPacket(sourceIP, destIP, localMac);
+            var result = nodeRef.processVirtualNetworkFrame(System.currentTimeMillis(), this.networkId, localMac, destMac, IPV6_PACKET, 0, packetData, nextDeadline);
             if (result != ResultCode.RESULT_OK) {
                 LogUtil.e(TAG, "发送NS包失败: " + result.toString());
             } else {
@@ -829,40 +926,60 @@ public class TunTapAdapter implements VirtualNetworkFrameListener {
      * @param joinTimeoutMs >0 时最多等待指定毫秒；<=0 时保持旧行为，等待线程完全退出
      */
     public void interrupt(long joinTimeoutMs) {
-        if (this.receiveThread != null) {
+        Thread thread;
+        FileInputStream input;
+        FileOutputStream output;
+        synchronized (this.threadLock) {
+            thread = this.receiveThread;
+            input = this.in;
+            output = this.out;
+        }
+        if (thread != null) {
+            thread.interrupt();
             try {
-                this.in.close();
-                this.out.close();
+                if (input != null) {
+                    input.close();
+                }
+                if (output != null) {
+                    output.close();
+                }
             } catch (IOException e) {
                 LogUtil.e(TAG, "Error stopping in/out: " + e.getMessage(), e);
             }
-            this.receiveThread.interrupt();
-            try {
-                if (joinTimeoutMs > 0) {
-                    this.receiveThread.join(joinTimeoutMs);
-                } else {
-                    this.receiveThread.join();
+            if (Thread.currentThread() != thread) {
+                try {
+                    if (joinTimeoutMs > 0) {
+                        thread.join(joinTimeoutMs);
+                    } else {
+                        thread.join();
+                    }
+                } catch (InterruptedException ignored) {
                 }
-            } catch (InterruptedException ignored) {
             }
-            if (this.receiveThread.isAlive()) {
+            if (thread.isAlive()) {
                 // 线程已收到 interrupt 且底层 fd 已关闭，后续会在异步读循环里自然退出；
                 // 这里只避免继续阻塞 VPN 重建路径，优先降低切网卡顿。
                 LogUtil.d(TAG, "TUN 接收线程在超时窗口后仍未退出，继续异步收尾");
             }
         }
+        if (thread == null || joinTimeoutMs <= 0) {
+            stopIdleTables();
+        }
     }
 
     public void join() throws InterruptedException {
-        this.receiveThread.join();
+        Thread thread = this.receiveThread;
+        if (thread != null && Thread.currentThread() != thread) {
+            thread.join();
+        }
     }
 
     private boolean isNeighborSolicitation(byte[] packetData) {
-        return packetData[6] == 58 && packetData[40] == -121;
+        return packetData != null && packetData.length > 40 && packetData[6] == 58 && packetData[40] == -121;
     }
 
     private boolean isNeighborAdvertisement(byte[] packetData) {
-        return packetData[6] == 58 && packetData[40] == -120;
+        return packetData != null && packetData.length > 40 && packetData[6] == 58 && packetData[40] == -120;
     }
 
     public boolean isRunning() {
@@ -992,12 +1109,15 @@ public class TunTapAdapter implements VirtualNetworkFrameListener {
                 }
 
                 // 在 fake-IP 模式下与 DirectConnectionManager 共享写锁
-                if (fakeIpModeActive) {
-                    synchronized (tunWriteLock) { this.out.write(frameData); }
-                } else {
-                    this.out.write(frameData);
+                FileOutputStream outRef = this.out;
+                if (outRef != null) {
+                    if (fakeIpModeActive) {
+                        synchronized (tunWriteLock) { outRef.write(frameData); }
+                    } else {
+                        outRef.write(frameData);
+                    }
+                    DebugLog.d(TAG, "IPv4数据包已写入本地TUN: 大小=" + frameData.length);
                 }
-                DebugLog.d(TAG, "IPv4数据包已写入本地TUN: 大小=" + frameData.length);
             } catch (Exception e) {
                 LogUtil.e(TAG, "向VPN套接字写入数据失败: " + e.getMessage(), e);
             }
@@ -1017,17 +1137,23 @@ public class TunTapAdapter implements VirtualNetworkFrameListener {
                             LogUtil.e(TAG, "IPv6多播订阅错误: " + result);
                         }
                     } else {
-                        this.ndpTable.setAddress(sourceIP, srcMac);
+                        NDPTable ndpRef = this.ndpTable;
+                        if (ndpRef != null) {
+                            ndpRef.setAddress(sourceIP, srcMac);
+                        }
                         DebugLog.d(TAG, "更新NDP表: IP=" + sourceIP + ", MAC=" + StringUtils.macAddressToString(srcMac));
                     }
                 }
                 // 在 fake-IP 模式下与 DirectConnectionManager 共享写锁
-                if (fakeIpModeActive) {
-                    synchronized (tunWriteLock) { this.out.write(frameData); }
-                } else {
-                    this.out.write(frameData);
+                FileOutputStream outRef = this.out;
+                if (outRef != null) {
+                    if (fakeIpModeActive) {
+                        synchronized (tunWriteLock) { outRef.write(frameData); }
+                    } else {
+                        outRef.write(frameData);
+                    }
+                    DebugLog.d(TAG, "IPv6数据包已写入本地TUN: 大小=" + frameData.length);
                 }
-                DebugLog.d(TAG, "IPv6数据包已写入本地TUN: 大小=" + frameData.length);
             } catch (Exception e) {
                 LogUtil.e(TAG, "向VPN套接字写入数据失败: " + e.getMessage(), e);
             }

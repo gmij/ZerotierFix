@@ -87,6 +87,10 @@ android {
         coreLibraryDesugaringEnabled true
     }
 
+    testOptions {
+        unitTests.returnDefaultValues = true
+    }
+
     configurations {
         all {
             exclude module: 'httpclient'
