@@ -60,6 +60,10 @@ public class ARPTable {
         return allocate.array();
     }
 
+    public boolean isRunning() {
+        return running;
+    }
+
     public void stop() {
         running = false;
         try {
